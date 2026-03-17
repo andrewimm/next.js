@@ -27,6 +27,7 @@ use turbopack_ecmascript_runtime::RuntimeType;
 use turbopack_node::execution_context::ExecutionContext;
 
 use crate::{
+    arguments::SwcPluginConfig,
     contexts::{
         NodeEnv, get_client_asset_context, get_client_compile_time_info,
         get_client_resolve_options_context,
@@ -112,6 +113,7 @@ pub async fn create_web_entry_source(
     node_env: Vc<NodeEnv>,
     source_maps_type: SourceMapsType,
     browserslist_query: RcStr,
+    swc_plugins: Vec<SwcPluginConfig>,
 ) -> Result<Vc<Box<dyn ContentSource>>> {
     let compile_time_info = get_client_compile_time_info(browserslist_query, node_env, true);
     let asset_context = get_client_asset_context(
@@ -120,6 +122,7 @@ pub async fn create_web_entry_source(
         compile_time_info,
         node_env,
         source_maps_type,
+        swc_plugins,
     );
     let chunking_context = get_client_chunking_context(
         root_path.clone(),

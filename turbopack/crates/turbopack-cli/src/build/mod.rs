@@ -48,7 +48,7 @@ use turbopack_node::{child_process_backend, execution_context::ExecutionContext}
 use turbopack_nodejs::NodeJsChunkingContext;
 
 use crate::{
-    arguments::{BuildArguments, Target},
+    arguments::{BuildArguments, SwcPluginConfig, Target},
     contexts::{NodeEnv, get_client_asset_context, get_client_compile_time_info},
     util::{
         EntryRequest, NormalizedDirs, normalize_dirs, normalize_entries, output_fs, project_fs,
@@ -70,6 +70,7 @@ pub struct TurbopackBuildBuilder {
     minify_type: MinifyType,
     target: Target,
     scope_hoist: bool,
+    swc_plugins: Vec<SwcPluginConfig>,
 }
 
 impl TurbopackBuildBuilder {
@@ -91,7 +92,13 @@ impl TurbopackBuildBuilder {
             },
             target: Target::Node,
             scope_hoist: true,
+            swc_plugins: vec![],
         }
+    }
+
+    pub fn swc_plugins(mut self, swc_plugins: Vec<SwcPluginConfig>) -> Self {
+        self.swc_plugins = swc_plugins;
+        self
     }
 
     pub fn entry_request(mut self, entry_asset_path: EntryRequest) -> Self {
@@ -151,6 +158,7 @@ impl TurbopackBuildBuilder {
                     self.minify_type,
                     self.target,
                     self.scope_hoist,
+                    self.swc_plugins.clone(),
                 );
 
                 // Await the result to propagate any errors.
@@ -192,6 +200,7 @@ async fn build_internal(
     minify_type: MinifyType,
     target: Target,
     scope_hoist: bool,
+    swc_plugins: Vec<SwcPluginConfig>,
 ) -> Result<Vc<()>> {
     let output_fs = output_fs(project_dir.clone());
     const OUTPUT_DIR: &str = "dist";
@@ -256,6 +265,7 @@ async fn build_internal(
         compile_time_info,
         node_env,
         source_maps_type,
+        swc_plugins,
     );
 
     let entry_requests = (*entry_requests
@@ -531,8 +541,16 @@ pub async fn build(args: &BuildArguments) -> Result<()> {
         noop_backing_storage(),
     ));
 
+    let swc_plugins: Vec<SwcPluginConfig> = args
+        .common
+        .swc_plugins
+        .iter()
+        .map(|p| p.to_config().map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<_>>()?;
+
     let mut builder = TurbopackBuildBuilder::new(tt.clone(), project_dir, root_dir)
         .log_detail(args.common.log_detail)
+        .swc_plugins(swc_plugins)
         .log_level(
             args.common
                 .log_level

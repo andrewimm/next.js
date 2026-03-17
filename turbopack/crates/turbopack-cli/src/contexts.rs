@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use turbo_rcstr::{RcStr, rcstr};
 use turbo_tasks::{ResolvedVc, Vc};
 use turbo_tasks_fs::{FileSystem, FileSystemPath};
@@ -25,11 +25,16 @@ use turbopack_core::{
     reference_type::ReferenceTypeCondition,
     resolve::options::{ImportMap, ImportMapping},
 };
-use turbopack_ecmascript::TreeShakingMode;
+use turbopack_ecmascript::{EcmascriptInputTransform, TreeShakingMode};
+use turbopack_ecmascript_plugins::transform::swc_ecma_transform_plugins::{
+    SwcEcmaTransformPluginsTransformer, SwcPluginModule,
+};
 use turbopack_node::{
     execution_context::ExecutionContext, transforms::postcss::PostCssTransformOptions,
 };
 use turbopack_resolve::resolve_options_context::ResolveOptionsContext;
+
+use crate::arguments::SwcPluginConfig;
 
 #[turbo_tasks::value(shared)]
 pub enum NodeEnv {
@@ -111,6 +116,7 @@ async fn get_client_module_options_context(
     env: ResolvedVc<Environment>,
     node_env: Vc<NodeEnv>,
     source_maps_type: SourceMapsType,
+    swc_plugins: Vec<SwcPluginConfig>,
 ) -> Result<Vc<ModuleOptionsContext>> {
     let is_dev = matches!(*node_env.await?, NodeEnv::Development);
     let module_options_context = ModuleOptionsContext {
@@ -143,6 +149,12 @@ async fn get_client_module_options_context(
         .resolved_cell(),
     );
 
+    let mut module_rules = Vec::new();
+    if !swc_plugins.is_empty() {
+        let rule = build_swc_plugin_rule(&swc_plugins).await?;
+        module_rules.push(rule);
+    }
+
     let module_options_context = ModuleOptionsContext {
         ecmascript: EcmascriptOptionsContext {
             enable_jsx,
@@ -153,6 +165,7 @@ async fn get_client_module_options_context(
             ..module_options_context.ecmascript.clone()
         },
         enable_postcss_transform: Some(PostCssTransformOptions::default().resolved_cell()),
+        module_rules,
         rules: vec![(
             foreign_code_context_condition(),
             module_options_context.clone().resolved_cell(),
@@ -164,6 +177,57 @@ async fn get_client_module_options_context(
     Ok(module_options_context)
 }
 
+/// Load SWC WASM plugins from disk and build a [`ModuleRule`] that applies them
+/// to all JS/TS files.
+async fn build_swc_plugin_rule(plugins: &[SwcPluginConfig]) -> Result<ModuleRule> {
+    let mut plugin_modules = Vec::with_capacity(plugins.len());
+    for plugin in plugins {
+        let wasm_bytes = tokio::fs::read(plugin.path.as_str())
+            .await
+            .with_context(|| format!("Failed to read SWC plugin: {}", plugin.path))?;
+        let config: serde_json::Value = serde_json::from_str(plugin.config.as_str())
+            .with_context(|| format!("Failed to parse plugin config for: {}", plugin.path))?;
+        let module = SwcPluginModule::new(plugin.path.clone(), wasm_bytes).resolved_cell();
+        plugin_modules.push((module, config));
+    }
+
+    let transformer = EcmascriptInputTransform::Plugin(ResolvedVc::cell(
+        Box::new(SwcEcmaTransformPluginsTransformer::new(plugin_modules))
+            as Box<dyn turbopack_ecmascript::CustomTransformer + Send + Sync>,
+    ));
+
+    // Match JS/TS files (not URL references)
+    let condition = RuleCondition::all(vec![
+        RuleCondition::not(RuleCondition::ReferenceType(ReferenceTypeCondition::Url(
+            None,
+        ))),
+        RuleCondition::any(vec![
+            RuleCondition::ResourcePathEndsWith(".js".to_string()),
+            RuleCondition::ResourcePathEndsWith(".jsx".to_string()),
+            RuleCondition::ResourcePathEndsWith(".mjs".to_string()),
+            RuleCondition::ResourcePathEndsWith(".cjs".to_string()),
+            RuleCondition::All(vec![
+                RuleCondition::ResourcePathEndsWith(".ts".to_string()),
+                RuleCondition::Not(Box::new(RuleCondition::ResourcePathEndsWith(
+                    ".d.ts".to_string(),
+                ))),
+            ]),
+            RuleCondition::ResourcePathEndsWith(".tsx".to_string()),
+            RuleCondition::ResourcePathEndsWith(".mts".to_string()),
+            RuleCondition::ResourcePathEndsWith(".cts".to_string()),
+        ]),
+    ]);
+
+    Ok(ModuleRule::new(
+        condition,
+        vec![ModuleRuleEffect::ExtendEcmascriptTransforms {
+            preprocess: ResolvedVc::cell(vec![]),
+            main: ResolvedVc::cell(vec![transformer]),
+            postprocess: ResolvedVc::cell(vec![]),
+        }],
+    ))
+}
+
 #[turbo_tasks::function]
 pub fn get_client_asset_context(
     project_path: FileSystemPath,
@@ -171,6 +235,7 @@ pub fn get_client_asset_context(
     compile_time_info: Vc<CompileTimeInfo>,
     node_env: Vc<NodeEnv>,
     source_maps_type: SourceMapsType,
+    swc_plugins: Vec<SwcPluginConfig>,
 ) -> Vc<Box<dyn AssetContext>> {
     let resolve_options_context =
         get_client_resolve_options_context(project_path.clone(), node_env);
@@ -180,6 +245,7 @@ pub fn get_client_asset_context(
         compile_time_info.environment(),
         node_env,
         source_maps_type,
+        swc_plugins,
     );
 
     let asset_context: Vc<Box<dyn AssetContext>> = Vc::upcast(ModuleAssetContext::new(

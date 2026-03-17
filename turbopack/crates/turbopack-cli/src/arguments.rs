@@ -7,8 +7,67 @@ use std::{
 use anyhow::anyhow;
 use bincode::{Decode, Encode};
 use clap::{Args, Parser, ValueEnum};
+use turbo_rcstr::RcStr;
 use turbo_tasks::{NonLocalValue, TaskInput, trace::TraceRawVcs};
 use turbopack_core::issue::IssueSeverity;
+
+/// A parsed `--swc-plugin` argument: path to a `.wasm` file plus optional JSON config.
+#[derive(Debug, Clone)]
+pub struct SwcPluginArg {
+    pub path: PathBuf,
+    pub config: serde_json::Value,
+}
+
+/// Turbo-tasks-compatible representation of SWC plugin configs for threading through
+/// `#[turbo_tasks::function]` boundaries.
+#[derive(
+    Clone, Debug, TaskInput, Hash, PartialEq, Eq, NonLocalValue, TraceRawVcs, Encode, Decode,
+)]
+pub struct SwcPluginConfig {
+    /// Absolute path to the `.wasm` plugin file.
+    pub path: RcStr,
+    /// JSON-serialized plugin configuration.
+    pub config: RcStr,
+}
+
+impl SwcPluginArg {
+    /// Convert to a turbo-tasks-compatible config, resolving the path to absolute.
+    pub fn to_config(&self) -> Result<SwcPluginConfig, std::io::Error> {
+        let abs_path = if self.path.is_absolute() {
+            self.path.clone()
+        } else {
+            std::env::current_dir()?.join(&self.path)
+        };
+        Ok(SwcPluginConfig {
+            path: abs_path.to_string_lossy().into(),
+            config: self.config.to_string().into(),
+        })
+    }
+}
+
+/// Parse `<path>` or `<path>:<json>` into an [`SwcPluginArg`].
+fn parse_swc_plugin(s: &str) -> Result<SwcPluginArg, String> {
+    // Find the first ':' that is followed by '{' (to avoid splitting on Windows drive letters
+    // like C:\...)
+    let (path_str, config) = match s.find(":{") {
+        Some(pos) => {
+            let (p, c) = s.split_at(pos);
+            let json: serde_json::Value =
+                serde_json::from_str(&c[1..]).map_err(|e| format!("invalid plugin config JSON: {e}"))?;
+            (p, json)
+        }
+        None => (s, serde_json::Value::Object(Default::default())),
+    };
+
+    let path = PathBuf::from(path_str);
+    if !path_str.ends_with(".wasm") {
+        return Err(format!(
+            "SWC plugin path must end with .wasm, got: {path_str}"
+        ));
+    }
+
+    Ok(SwcPluginArg { path, config })
+}
 
 #[derive(Debug, Parser)]
 #[clap(author, version, about, long_about = None)]
@@ -31,6 +90,14 @@ impl Arguments {
         match self {
             Arguments::Build(args) => args.common.worker_threads,
             Arguments::Dev(args) => args.common.worker_threads,
+        }
+    }
+
+    /// SWC WASM plugins to apply. see [CommonArguments]::swc_plugins
+    pub fn swc_plugins(&self) -> &[SwcPluginArg] {
+        match self {
+            Arguments::Build(args) => &args.common.swc_plugins,
+            Arguments::Dev(args) => &args.common.swc_plugins,
         }
     }
 }
@@ -95,6 +162,12 @@ pub struct CommonArguments {
     /// Number of worker threads to use for parallel processing
     #[clap(long)]
     pub worker_threads: Option<usize>,
+
+    /// SWC WASM transform plugin. Can be specified multiple times.
+    /// Format: <path-to-plugin.wasm> or <path-to-plugin.wasm>:<json-config>
+    /// Example: --swc-plugin ./my-plugin.wasm --swc-plugin ./other.wasm:'{"key":"value"}'
+    #[clap(long = "swc-plugin", value_parser = parse_swc_plugin, num_args = 1)]
+    pub swc_plugins: Vec<SwcPluginArg>,
     // Enable experimental garbage collection with the provided memory limit in
     // MB.
     // #[clap(long)]
