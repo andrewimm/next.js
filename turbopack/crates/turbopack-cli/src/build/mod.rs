@@ -13,13 +13,13 @@ use turbo_tasks::{ResolvedVc, TransientInstance, TryJoinIterExt, TurboTasks, Vc,
 use turbo_tasks_backend::{
     BackendOptions, NoopBackingStorage, TurboTasksBackend, noop_backing_storage,
 };
-use turbo_tasks_fs::FileSystem;
+use turbo_tasks_fs::{File, FileContent, FileSystem};
 use turbo_unix_path::join_path;
 use turbopack::global_module_ids::get_global_module_id_strategy;
 use turbopack_browser::{BrowserChunkingContext, CurrentChunkMethod};
 use turbopack_cli_utils::issue::{ConsoleUi, LogOptions};
 use turbopack_core::{
-    asset::Asset,
+    asset::{Asset, AssetContent},
     chunk::{
         ChunkingConfig, ChunkingContext, ChunkingContextExt, ContentHashing, EvaluatableAsset,
         MangleType, MinifyType, SourceMapsType, availability_info::AvailabilityInfo,
@@ -48,7 +48,7 @@ use turbopack_node::{child_process_backend, execution_context::ExecutionContext}
 use turbopack_nodejs::NodeJsChunkingContext;
 
 use crate::{
-    arguments::{BuildArguments, SwcPluginConfig, Target},
+    arguments::{BuildArguments, SwcPluginConfig, Target, WebpackLoaderConfig},
     contexts::{NodeEnv, get_client_asset_context, get_client_compile_time_info},
     util::{
         EntryRequest, NormalizedDirs, normalize_dirs, normalize_entries, output_fs, project_fs,
@@ -71,6 +71,7 @@ pub struct TurbopackBuildBuilder {
     target: Target,
     scope_hoist: bool,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 }
 
 impl TurbopackBuildBuilder {
@@ -93,11 +94,17 @@ impl TurbopackBuildBuilder {
             target: Target::Node,
             scope_hoist: true,
             swc_plugins: vec![],
+            webpack_loaders: vec![],
         }
     }
 
     pub fn swc_plugins(mut self, swc_plugins: Vec<SwcPluginConfig>) -> Self {
         self.swc_plugins = swc_plugins;
+        self
+    }
+
+    pub fn webpack_loaders(mut self, webpack_loaders: Vec<WebpackLoaderConfig>) -> Self {
+        self.webpack_loaders = webpack_loaders;
         self
     }
 
@@ -147,9 +154,17 @@ impl TurbopackBuildBuilder {
     }
 
     pub async fn build(self) -> Result<()> {
+        let log_options = LogOptions {
+            project_dir: PathBuf::from(self.project_dir.clone()),
+            current_dir: current_dir().unwrap(),
+            show_all: self.show_all,
+            log_detail: self.log_detail,
+            log_level: self.log_level,
+        };
+
         self.turbo_tasks
             .run_once(async move {
-                let build_result_op = build_internal(
+                let build_result_op = build_and_handle_issues(
                     self.project_dir.clone(),
                     self.root_dir,
                     self.entry_requests.clone(),
@@ -159,35 +174,64 @@ impl TurbopackBuildBuilder {
                     self.target,
                     self.scope_hoist,
                     self.swc_plugins.clone(),
+                    self.webpack_loaders.clone(),
+                    TransientInstance::new(log_options),
                 );
 
-                // Await the result to propagate any errors.
                 build_result_op.read_strongly_consistent().await?;
-
-                apply_effects(build_result_op).await?;
-
-                let issue_reporter: Vc<Box<dyn IssueReporter>> =
-                    Vc::upcast(ConsoleUi::new(TransientInstance::new(LogOptions {
-                        project_dir: PathBuf::from(self.project_dir),
-                        current_dir: current_dir().unwrap(),
-                        show_all: self.show_all,
-                        log_detail: self.log_detail,
-                        log_level: self.log_level,
-                    })));
-
-                handle_issues(
-                    build_result_op,
-                    issue_reporter,
-                    IssueSeverity::Error,
-                    None,
-                    None,
-                )
-                .await?;
 
                 Ok(())
             })
             .await
     }
+}
+
+/// Wrapper that runs the build inside a turbo-tasks function context, then applies
+/// effects and reports issues. This avoids eventually-consistent reads from the
+/// top-level `run_once` task, which would panic.
+#[turbo_tasks::function(operation)]
+async fn build_and_handle_issues(
+    project_dir: RcStr,
+    root_dir: RcStr,
+    entry_requests: Vec<EntryRequest>,
+    browserslist_query: RcStr,
+    source_maps_type: SourceMapsType,
+    minify_type: MinifyType,
+    target: Target,
+    scope_hoist: bool,
+    swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
+    log_options: TransientInstance<LogOptions>,
+) -> Result<Vc<()>> {
+    let build_op = build_internal(
+        project_dir,
+        root_dir,
+        entry_requests,
+        browserslist_query,
+        source_maps_type,
+        minify_type,
+        target,
+        scope_hoist,
+        swc_plugins,
+        webpack_loaders,
+    );
+
+    build_op.read_strongly_consistent().await?;
+    apply_effects(build_op).await?;
+
+    let issue_reporter: Vc<Box<dyn IssueReporter>> =
+        Vc::upcast(ConsoleUi::new(log_options));
+
+    handle_issues(
+        build_op,
+        issue_reporter,
+        IssueSeverity::Error,
+        None,
+        None,
+    )
+    .await?;
+
+    Ok(Default::default())
 }
 
 #[turbo_tasks::function(operation)]
@@ -201,6 +245,7 @@ async fn build_internal(
     target: Target,
     scope_hoist: bool,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 ) -> Result<Vc<()>> {
     let output_fs = output_fs(project_dir.clone());
     const OUTPUT_DIR: &str = "dist";
@@ -266,6 +311,7 @@ async fn build_internal(
         node_env,
         source_maps_type,
         swc_plugins,
+        webpack_loaders,
     );
 
     let entry_requests = (*entry_requests
@@ -507,6 +553,29 @@ async fn build_internal(
         .try_join()
         .await?;
 
+    // Collect chunk paths for HTML generation before moving entry_chunk_groups.
+    let chunk_paths = if matches!(target, Target::Browser) {
+        let mut scripts = Vec::new();
+        let mut stylesheets = Vec::new();
+        for group in &entry_chunk_groups {
+            for chunk in &*group.await?.assets.await? {
+                let chunk_path = chunk.path().await?;
+                if let Some(rel) = build_output_root.get_path_to(&chunk_path) {
+                    if rel.ends_with(".js") {
+                        scripts.push(format!("<script src=\"{rel}\"></script>"));
+                    } else if rel.ends_with(".css") {
+                        stylesheets.push(format!(
+                            "<link rel=\"stylesheet\" href=\"{rel}\">"
+                        ));
+                    }
+                }
+            }
+        }
+        Some((scripts, stylesheets))
+    } else {
+        None
+    };
+
     let all_assets = async move {
         let mut all_assets: FxHashSet<ResolvedVc<Box<dyn OutputAsset>>> = FxHashSet::default();
         for group in entry_chunk_groups {
@@ -522,6 +591,21 @@ async fn build_internal(
         .map(|c| async move { c.content().write(c.path().owned().await?).await })
         .try_join()
         .await?;
+
+    // For browser builds, generate an index.html with the correct script/link tags.
+    if let Some((scripts, stylesheets)) = chunk_paths {
+        let html = format!(
+            "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{}\n</head>\n<body>\n\
+             {}\n</body>\n</html>\n",
+            stylesheets.join("\n"),
+            scripts.join("\n"),
+        );
+
+        let html_path = build_output_root.join("index.html")?;
+        AssetContent::file(FileContent::Content(File::from(html)).cell())
+            .write(html_path)
+            .await?;
+    }
 
     Ok(Default::default())
 }
@@ -548,9 +632,17 @@ pub async fn build(args: &BuildArguments) -> Result<()> {
         .map(|p| p.to_config().map_err(|e| anyhow::anyhow!(e)))
         .collect::<Result<_>>()?;
 
+    let webpack_loaders: Vec<WebpackLoaderConfig> = args
+        .common
+        .webpack_loaders
+        .iter()
+        .map(|l| l.to_config().map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<_>>()?;
+
     let mut builder = TurbopackBuildBuilder::new(tt.clone(), project_dir, root_dir)
         .log_detail(args.common.log_detail)
         .swc_plugins(swc_plugins)
+        .webpack_loaders(webpack_loaders)
         .log_level(
             args.common
                 .log_level

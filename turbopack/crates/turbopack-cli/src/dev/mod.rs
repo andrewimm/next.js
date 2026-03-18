@@ -45,7 +45,7 @@ use turbopack_nodejs::NodeJsChunkingContext;
 
 use self::web_entry_source::create_web_entry_source;
 use crate::{
-    arguments::{DevArguments, SwcPluginConfig},
+    arguments::{DevArguments, SwcPluginConfig, WebpackLoaderConfig},
     contexts::NodeEnv,
     util::{
         EntryRequest, NormalizedDirs, normalize_dirs, normalize_entries, output_fs, project_fs,
@@ -71,6 +71,7 @@ pub struct TurbopackDevServerBuilder {
     log_detail: bool,
     allow_retry: bool,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 }
 
 impl TurbopackDevServerBuilder {
@@ -96,11 +97,20 @@ impl TurbopackDevServerBuilder {
             log_detail: false,
             allow_retry: false,
             swc_plugins: vec![],
+            webpack_loaders: vec![],
         }
     }
 
     pub fn swc_plugins(mut self, swc_plugins: Vec<SwcPluginConfig>) -> TurbopackDevServerBuilder {
         self.swc_plugins = swc_plugins;
+        self
+    }
+
+    pub fn webpack_loaders(
+        mut self,
+        webpack_loaders: Vec<WebpackLoaderConfig>,
+    ) -> TurbopackDevServerBuilder {
+        self.webpack_loaders = webpack_loaders;
         self
     }
 
@@ -226,6 +236,7 @@ impl TurbopackDevServerBuilder {
         });
 
         let swc_plugins = self.swc_plugins;
+        let webpack_loaders = self.webpack_loaders;
         #[derive(Clone, TraceRawVcs, NonLocalValue)]
         struct ServerSourceProvider {
             root_dir: RcStr,
@@ -234,6 +245,7 @@ impl TurbopackDevServerBuilder {
             eager_compile: bool,
             browserslist_query: RcStr,
             swc_plugins: Vec<SwcPluginConfig>,
+            webpack_loaders: Vec<WebpackLoaderConfig>,
         }
         impl SourceProvider for ServerSourceProvider {
             fn get_source(&self) -> OperationVc<Box<dyn ContentSource>> {
@@ -244,6 +256,7 @@ impl TurbopackDevServerBuilder {
                     self.eager_compile,
                     self.browserslist_query.clone(),
                     self.swc_plugins.clone(),
+                    self.webpack_loaders.clone(),
                 )
             }
         }
@@ -254,6 +267,7 @@ impl TurbopackDevServerBuilder {
             eager_compile,
             browserslist_query,
             swc_plugins,
+            webpack_loaders,
         };
 
         let issue_reporter_arc = Arc::new(move || issue_provider.get_issue_reporter());
@@ -269,6 +283,7 @@ async fn source(
     eager_compile: bool,
     browserslist_query: RcStr,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 ) -> Result<Vc<Box<dyn ContentSource>>> {
     let project_relative = project_dir.strip_prefix(&*root_dir).unwrap();
     let project_relative: RcStr = project_relative
@@ -350,6 +365,7 @@ async fn source(
         Default::default(),
         browserslist_query,
         swc_plugins,
+        webpack_loaders,
     )
     .to_resolved()
     .await?;
@@ -404,6 +420,13 @@ pub async fn start_server(args: &DevArguments) -> Result<()> {
         .map(|p| p.to_config().map_err(|e| anyhow::anyhow!(e)))
         .collect::<Result<_>>()?;
 
+    let webpack_loaders: Vec<WebpackLoaderConfig> = args
+        .common
+        .webpack_loaders
+        .iter()
+        .map(|l| l.to_config().map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<_>>()?;
+
     let mut server = TurbopackDevServerBuilder::new(tt, project_dir, root_dir)
         .eager_compile(args.eager_compile)
         .hostname(args.hostname)
@@ -411,6 +434,7 @@ pub async fn start_server(args: &DevArguments) -> Result<()> {
         .log_detail(args.common.log_detail)
         .show_all(args.common.show_all)
         .swc_plugins(swc_plugins)
+        .webpack_loaders(webpack_loaders)
         .log_level(
             args.common
                 .log_level

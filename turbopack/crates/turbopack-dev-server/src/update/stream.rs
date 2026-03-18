@@ -116,6 +116,7 @@ async fn get_update_stream_item_operation(
     from: ResolvedVc<VersionState>,
     get_content: TransientInstance<GetContentFn>,
 ) -> Result<Vc<UpdateStreamItem>> {
+    eprintln!("[HMR-DEBUG] get_update_stream_item for resource: {resource}");
     let content_op = get_content.call();
     let content_result = content_op.read_strongly_consistent().await;
     let mut plain_issues = peek_issues(content_op).await?;
@@ -169,8 +170,17 @@ async fn get_update_stream_item_operation(
 
             extend_issues(&mut plain_issues, peek_issues(update_op).await?);
 
+            let update = update_op.connect().await?;
+            let update_type = match &*update {
+                Update::None => "None",
+                Update::Total(_) => "Total",
+                Update::Partial(_) => "Partial",
+                Update::Missing => "Missing",
+            };
+            eprintln!("[HMR-DEBUG] resource={resource} update_type={update_type}");
+
             Ok(UpdateStreamItem::Found {
-                update: update_op.connect().await?,
+                update,
                 issues: plain_issues,
             }
             .cell())
@@ -257,6 +267,12 @@ async fn compute_update_stream(
     let item = get_update_stream_item_operation(resource, from, get_content)
         .read_strongly_consistent()
         .await;
+
+    // Small delay to let cascading invalidations (e.g. from webpack loader source
+    // transforms affecting multiple query-variant modules) settle before sending
+    // the update. Without this, the client may receive an update referencing chunks
+    // that are still being recomputed from a cascading invalidation.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // Send update. Ignore channel closed error.
     let _ = sender.0.send(item).await;

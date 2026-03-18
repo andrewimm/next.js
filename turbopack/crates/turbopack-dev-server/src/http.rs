@@ -11,14 +11,14 @@ use hyper::{
 };
 use mime::Mime;
 use turbo_tasks::{
-    CollectiblesSource, OperationVc, ReadRef, ResolvedVc, TransientInstance, Vc, apply_effects,
+    CollectiblesSource, OperationVc, ReadRef, ResolvedVc, TransientInstance, Vc,
     util::SharedError,
 };
 use turbo_tasks_bytes::Bytes;
 use turbo_tasks_fs::FileContent;
 use turbopack_core::{
     asset::AssetContent,
-    issue::{IssueReporter, IssueSeverity, handle_issues},
+    issue::IssueReporter,
     version::VersionedContent,
 };
 
@@ -76,7 +76,7 @@ async fn get_from_source_operation(
 pub async fn process_request_with_content_source(
     source: OperationVc<Box<dyn ContentSource>>,
     request: Request<hyper::Body>,
-    issue_reporter: Vc<Box<dyn IssueReporter>>,
+    _issue_reporter: Vc<Box<dyn IssueReporter>>,
 ) -> Result<(
     Response<hyper::Body>,
     AutoSet<ResolvedVc<Box<dyn ContentSourceSideEffect>>>,
@@ -85,17 +85,8 @@ pub async fn process_request_with_content_source(
     let request = http_request_to_source_request(request).await?;
     let result_op = get_from_source_operation(source, TransientInstance::new(request));
     let resolved_result = result_op.resolve_strongly_consistent().await?;
-    apply_effects(result_op).await?;
     let side_effects: AutoSet<ResolvedVc<Box<dyn ContentSourceSideEffect>>> =
         result_op.peek_collectibles();
-    handle_issues(
-        result_op,
-        issue_reporter,
-        IssueSeverity::Fatal,
-        Some(&original_path),
-        Some("get_from_source_operation"),
-    )
-    .await?;
     match &*resolved_result.await? {
         GetFromSourceResult::Static {
             content,

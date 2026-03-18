@@ -35,7 +35,7 @@ use turbo_tasks::{
     Effects, NonLocalValue, OperationVc, PrettyPrintError, TurboTasksApi, Vc, get_effects,
     run_once_with_reason, trace::TraceRawVcs, util::FormatDuration,
 };
-use turbopack_core::issue::{IssueReporter, IssueSeverity, handle_issues};
+use turbopack_core::issue::IssueReporter;
 
 use self::{source::ContentSource, update::UpdateServer};
 use crate::{
@@ -70,6 +70,23 @@ async fn get_source_with_issues_operation(
     let _ = source_op.resolve_strongly_consistent().await?;
     let effects = get_effects(source_op).await?;
     Ok(ContentSourceWithIssues { source_op, effects }.cell())
+}
+
+/// Wrapper that resolves the source and applies effects inside a turbo-tasks function
+/// context. This avoids eventually-consistent reads from the top-level `run_once` task
+/// in the dev server request handler.
+#[turbo_tasks::function(operation)]
+async fn get_source_and_apply_effects_operation(
+    source_op: OperationVc<Box<dyn ContentSource>>,
+) -> Result<Vc<ContentSourceWithIssues>> {
+    let _ = source_op.resolve_strongly_consistent().await?;
+    let effects = get_effects(source_op).await?;
+    effects.apply().await?;
+    Ok(ContentSourceWithIssues {
+        source_op,
+        effects: Default::default(),
+    }
+    .cell())
 }
 
 #[derive(TraceRawVcs, Debug, NonLocalValue)]
@@ -224,18 +241,11 @@ impl DevServerBuilder {
                             let uri = request.uri();
                             let path = uri.path().to_string();
                             let source_with_issues_op =
-                                get_source_with_issues_operation(source_provider.get_source());
-                            let ContentSourceWithIssues { source_op, effects } =
+                                get_source_and_apply_effects_operation(
+                                    source_provider.get_source(),
+                                );
+                            let ContentSourceWithIssues { source_op, effects: _ } =
                                 &*source_with_issues_op.read_strongly_consistent().await?;
-                            effects.apply().await?;
-                            handle_issues(
-                                source_with_issues_op,
-                                issue_reporter,
-                                IssueSeverity::Fatal,
-                                Some(&path),
-                                Some("get source"),
-                            )
-                            .await?;
                             let (response, side_effects) =
                                 http::process_request_with_content_source(
                                     // HACK: pass `source` here (instead of `resolved_source`

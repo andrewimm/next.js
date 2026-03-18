@@ -45,6 +45,113 @@ impl SwcPluginArg {
     }
 }
 
+/// A parsed `--webpack-loader` argument: glob pattern, loader name, optional module type, and
+/// optional JSON config.
+#[derive(Debug, Clone)]
+pub struct WebpackLoaderArg {
+    pub glob: String,
+    pub module_type: Option<String>,
+    pub loader: String,
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Turbo-tasks-compatible representation of webpack loader configs.
+///
+/// The `options` field is a JSON-serialized `serde_json::Map` that was already validated during
+/// argument parsing. The round-trip through RcStr is required because `serde_json::Map` does not
+/// implement the turbo-tasks traits needed to cross `#[turbo_tasks::function]` boundaries.
+#[derive(
+    Clone, Debug, TaskInput, Hash, PartialEq, Eq, NonLocalValue, TraceRawVcs, Encode, Decode,
+)]
+pub struct WebpackLoaderConfig {
+    /// Glob pattern to match files (e.g. `*.svg`, `**/*.css`).
+    pub glob: RcStr,
+    /// Optional module type (e.g. `ecmascript`, `css`). Tells turbopack how to treat the
+    /// loader output without renaming the file, preserving the original module identity for HMR.
+    pub module_type: Option<RcStr>,
+    /// Loader package name (e.g. `@svgr/webpack`, `sass-loader`).
+    pub loader: RcStr,
+    /// JSON-serialized loader options (always a valid JSON object).
+    pub options: RcStr,
+}
+
+impl WebpackLoaderArg {
+    pub fn to_config(&self) -> Result<WebpackLoaderConfig, std::io::Error> {
+        // Resolve relative loader paths to absolute so they work in turbopack's
+        // evaluation context (which runs from a different directory).
+        let loader: RcStr = if self.loader.starts_with('.') {
+            let abs = std::env::current_dir()?.join(&self.loader);
+            abs.to_string_lossy().into()
+        } else {
+            self.loader.as_str().into()
+        };
+        Ok(WebpackLoaderConfig {
+            glob: self.glob.as_str().into(),
+            module_type: self.module_type.as_deref().map(Into::into),
+            loader,
+            options: serde_json::to_string(&self.options)
+                .unwrap_or_default()
+                .into(),
+        })
+    }
+}
+
+/// Parse a `--webpack-loader` value into a [`WebpackLoaderArg`].
+///
+/// Formats:
+/// - `<glob>:<loader>` — e.g. `*.css:css-loader`
+/// - `<glob>=<type>:<loader>` — e.g. `*.vue=ecmascript:vue-loader` (treat output as ecmascript)
+/// - `<glob>:<loader>:<json-config>` — e.g. `*.css:css-loader:{"modules":true}`
+/// - `<glob>=<type>:<loader>:<json-config>` — all combined
+///
+/// Valid types: ecmascript, typescript, css, css-module, json, asset, wasm, raw, node, bytes
+fn parse_webpack_loader(s: &str) -> Result<WebpackLoaderArg, String> {
+    // Split on first ':' to get glob[=type] portion
+    let (glob_part, rest) = s.split_once(':').ok_or_else(|| {
+        "expected format: <glob>:<loader> or <glob>=<type>:<loader>".to_string()
+    })?;
+
+    if glob_part.is_empty() {
+        return Err("glob pattern cannot be empty".to_string());
+    }
+
+    // Check for '=' to extract optional module_type
+    let (glob, module_type) = match glob_part.split_once('=') {
+        Some((g, t)) => {
+            if g.is_empty() {
+                return Err("glob pattern cannot be empty".to_string());
+            }
+            if t.is_empty() {
+                return Err("module type cannot be empty".to_string());
+            }
+            (g, Some(t.to_string()))
+        }
+        None => (glob_part, None),
+    };
+
+    // Split rest on ':{' to separate loader name from optional JSON config
+    let (loader, options) = match rest.find(":{") {
+        Some(pos) => {
+            let (l, c) = rest.split_at(pos);
+            let json: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&c[1..])
+                .map_err(|e| format!("invalid loader config JSON: {e}"))?;
+            (l, json)
+        }
+        None => (rest, Default::default()),
+    };
+
+    if loader.is_empty() {
+        return Err("loader name cannot be empty".to_string());
+    }
+
+    Ok(WebpackLoaderArg {
+        glob: glob.to_string(),
+        module_type,
+        loader: loader.to_string(),
+        options,
+    })
+}
+
 /// Parse `<path>` or `<path>:<json>` into an [`SwcPluginArg`].
 fn parse_swc_plugin(s: &str) -> Result<SwcPluginArg, String> {
     // Find the first ':' that is followed by '{' (to avoid splitting on Windows drive letters
@@ -52,8 +159,8 @@ fn parse_swc_plugin(s: &str) -> Result<SwcPluginArg, String> {
     let (path_str, config) = match s.find(":{") {
         Some(pos) => {
             let (p, c) = s.split_at(pos);
-            let json: serde_json::Value =
-                serde_json::from_str(&c[1..]).map_err(|e| format!("invalid plugin config JSON: {e}"))?;
+            let json: serde_json::Value = serde_json::from_str(&c[1..])
+                .map_err(|e| format!("invalid plugin config JSON: {e}"))?;
             (p, json)
         }
         None => (s, serde_json::Value::Object(Default::default())),
@@ -98,6 +205,14 @@ impl Arguments {
         match self {
             Arguments::Build(args) => &args.common.swc_plugins,
             Arguments::Dev(args) => &args.common.swc_plugins,
+        }
+    }
+
+    /// Webpack loaders to apply. see [CommonArguments]::webpack_loaders
+    pub fn webpack_loaders(&self) -> &[WebpackLoaderArg] {
+        match self {
+            Arguments::Build(args) => &args.common.webpack_loaders,
+            Arguments::Dev(args) => &args.common.webpack_loaders,
         }
     }
 }
@@ -168,6 +283,15 @@ pub struct CommonArguments {
     /// Example: --swc-plugin ./my-plugin.wasm --swc-plugin ./other.wasm:'{"key":"value"}'
     #[clap(long = "swc-plugin", value_parser = parse_swc_plugin, num_args = 1)]
     pub swc_plugins: Vec<SwcPluginArg>,
+
+    /// Webpack loader to apply to matching files. Can be specified multiple times.
+    /// Format: <glob>:<loader> or <glob>=<type>:<loader> or <glob>:<loader>:<json-config>
+    /// Use =<type> to set the module type (e.g. *.vue=ecmascript:vue-loader).
+    /// Valid types: ecmascript, typescript, css, css-module, json, asset, raw
+    /// Example: --webpack-loader '*.vue=ecmascript:vue-loader' --webpack-loader
+    /// '*.css:css-loader:{"modules":true}'
+    #[clap(long = "webpack-loader", value_parser = parse_webpack_loader, num_args = 1)]
+    pub webpack_loaders: Vec<WebpackLoaderArg>,
     // Enable experimental garbage collection with the provided memory limit in
     // MB.
     // #[clap(long)]

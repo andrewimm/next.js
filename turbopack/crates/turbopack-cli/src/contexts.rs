@@ -8,8 +8,10 @@ use turbopack::{
     ModuleAssetContext,
     collect_module::CollectModuleType,
     module_options::{
-        EcmascriptOptionsContext, JsxTransformOptions, ModuleOptionsContext, ModuleRule,
-        ModuleRuleEffect, ModuleType, RuleCondition, TypescriptTransformOptions,
+        EcmascriptOptionsContext, JsxTransformOptions, LoaderRuleItem, ModuleOptionsContext,
+        ModuleRule, ModuleRuleEffect, ModuleType, RuleCondition, TypescriptTransformOptions,
+        WebpackLoaderBuiltinConditionSet, WebpackLoaderBuiltinConditionSetMatch,
+        WebpackLoadersOptions,
     },
 };
 use turbopack_browser::react_refresh::assert_can_resolve_react_refresh;
@@ -22,8 +24,12 @@ use turbopack_core::{
     environment::{BrowserEnvironment, Environment, ExecutionEnvironment},
     free_var_references,
     ident::Layer,
+    loader::WebpackLoaderItem,
     reference_type::ReferenceTypeCondition,
-    resolve::options::{ImportMap, ImportMapping},
+    resolve::{
+        ExternalTraced, ExternalType,
+        options::{ImportMap, ImportMapping},
+    },
 };
 use turbopack_ecmascript::{EcmascriptInputTransform, TreeShakingMode};
 use turbopack_ecmascript_plugins::transform::swc_ecma_transform_plugins::{
@@ -34,7 +40,18 @@ use turbopack_node::{
 };
 use turbopack_resolve::resolve_options_context::ResolveOptionsContext;
 
-use crate::arguments::SwcPluginConfig;
+use crate::arguments::{SwcPluginConfig, WebpackLoaderConfig};
+
+/// A no-op condition set for the standalone CLI (no framework-specific conditions).
+#[turbo_tasks::value]
+struct CliWebpackLoaderBuiltinConditionSet;
+
+#[turbo_tasks::value_impl]
+impl WebpackLoaderBuiltinConditionSet for CliWebpackLoaderBuiltinConditionSet {
+    fn match_condition(&self, _condition: &str) -> WebpackLoaderBuiltinConditionSetMatch {
+        WebpackLoaderBuiltinConditionSetMatch::Invalid
+    }
+}
 
 #[turbo_tasks::value(shared)]
 pub enum NodeEnv {
@@ -117,6 +134,7 @@ async fn get_client_module_options_context(
     node_env: Vc<NodeEnv>,
     source_maps_type: SourceMapsType,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 ) -> Result<Vc<ModuleOptionsContext>> {
     let is_dev = matches!(*node_env.await?, NodeEnv::Development);
     let module_options_context = ModuleOptionsContext {
@@ -155,6 +173,16 @@ async fn get_client_module_options_context(
         module_rules.push(rule);
     }
 
+    let enable_webpack_loaders = if !webpack_loaders.is_empty() {
+        Some(
+            build_webpack_loaders_options(&webpack_loaders)
+                .await?
+                .resolved_cell(),
+        )
+    } else {
+        None
+    };
+
     let module_options_context = ModuleOptionsContext {
         ecmascript: EcmascriptOptionsContext {
             enable_jsx,
@@ -165,6 +193,7 @@ async fn get_client_module_options_context(
             ..module_options_context.ecmascript.clone()
         },
         enable_postcss_transform: Some(PostCssTransformOptions::default().resolved_cell()),
+        enable_webpack_loaders,
         module_rules,
         rules: vec![(
             foreign_code_context_condition(),
@@ -191,10 +220,10 @@ async fn build_swc_plugin_rule(plugins: &[SwcPluginConfig]) -> Result<ModuleRule
         plugin_modules.push((module, config));
     }
 
-    let transformer = EcmascriptInputTransform::Plugin(ResolvedVc::cell(
-        Box::new(SwcEcmaTransformPluginsTransformer::new(plugin_modules))
-            as Box<dyn turbopack_ecmascript::CustomTransformer + Send + Sync>,
-    ));
+    let transformer = EcmascriptInputTransform::Plugin(ResolvedVc::cell(Box::new(
+        SwcEcmaTransformPluginsTransformer::new(plugin_modules),
+    )
+        as Box<dyn turbopack_ecmascript::CustomTransformer + Send + Sync>));
 
     // Match JS/TS files (not URL references)
     let condition = RuleCondition::all(vec![
@@ -228,6 +257,71 @@ async fn build_swc_plugin_rule(plugins: &[SwcPluginConfig]) -> Result<ModuleRule
     ))
 }
 
+/// Build [`WebpackLoadersOptions`] from CLI loader configs, grouping loaders by glob pattern.
+async fn build_webpack_loaders_options(
+    loaders: &[WebpackLoaderConfig],
+) -> Result<WebpackLoadersOptions> {
+    // Group loaders by glob pattern, preserving order within each glob.
+    // module_type is per-rule (not per-loader), so we take the first one specified for each glob.
+    let mut rules: Vec<(RcStr, Option<RcStr>, Vec<WebpackLoaderItem>)> = Vec::new();
+    for loader in loaders {
+        // Safe to expect: the JSON was validated during CLI argument parsing.
+        let options: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(loader.options.as_str())
+                .expect("loader options were validated at parse time");
+        let item = WebpackLoaderItem {
+            loader: loader.loader.clone(),
+            options,
+        };
+        // Append to existing group or create a new one.
+        if let Some(entry) = rules.iter_mut().find(|(g, _, _)| *g == loader.glob) {
+            // Use the first module_type specified for this glob.
+            if entry.1.is_none() {
+                entry.1.clone_from(&loader.module_type);
+            }
+            entry.2.push(item);
+        } else {
+            rules.push((loader.glob.clone(), loader.module_type.clone(), vec![item]));
+        }
+    }
+
+    let webpack_rules: Vec<(RcStr, LoaderRuleItem)> = rules
+        .into_iter()
+        .map(|(glob, module_type, items)| {
+            (
+                glob,
+                LoaderRuleItem {
+                    loaders: ResolvedVc::cell(items),
+                    rename_as: None,
+                    condition: None,
+                    module_type,
+                },
+            )
+        })
+        .collect();
+
+    // Mark loader-runner as an external CommonJS require so it uses native Node.js
+    // require() at runtime. This is critical because loader-runner internally uses
+    // dynamic require(loader.path) which turbopack can't statically analyze.
+    // Next.js does the same thing, pointing to its bundled copy.
+    let loader_runner_package = ImportMapping::External(
+        Some(rcstr!("loader-runner")),
+        ExternalType::CommonJs,
+        ExternalTraced::Untraced,
+    )
+    .resolved_cell();
+
+    Ok(WebpackLoadersOptions {
+        rules: ResolvedVc::cell(webpack_rules),
+        builtin_conditions: Vc::upcast::<Box<dyn WebpackLoaderBuiltinConditionSet>>(
+            CliWebpackLoaderBuiltinConditionSet.cell(),
+        )
+        .to_resolved()
+        .await?,
+        loader_runner_package: Some(loader_runner_package),
+    })
+}
+
 #[turbo_tasks::function]
 pub fn get_client_asset_context(
     project_path: FileSystemPath,
@@ -236,6 +330,7 @@ pub fn get_client_asset_context(
     node_env: Vc<NodeEnv>,
     source_maps_type: SourceMapsType,
     swc_plugins: Vec<SwcPluginConfig>,
+    webpack_loaders: Vec<WebpackLoaderConfig>,
 ) -> Vc<Box<dyn AssetContext>> {
     let resolve_options_context =
         get_client_resolve_options_context(project_path.clone(), node_env);
@@ -246,6 +341,7 @@ pub fn get_client_asset_context(
         node_env,
         source_maps_type,
         swc_plugins,
+        webpack_loaders,
     );
 
     let asset_context: Vc<Box<dyn AssetContext>> = Vc::upcast(ModuleAssetContext::new(

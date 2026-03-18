@@ -113,6 +113,7 @@ where
     ) -> Result<ControlFlow<()>> {
         match message {
             Some(ClientMessage::Subscribe { resource }) => {
+                eprintln!("[HMR-DEBUG] client subscribing to: {resource}");
                 let get_content_capture =
                     (source_provider.clone(), resource_to_request(&resource)?);
                 match UpdateStream::new(
@@ -173,8 +174,11 @@ where
         resource: ResourceIdentifier,
         update_item: &UpdateStreamItem,
     ) -> Result<()> {
+        eprintln!("[HMR-DEBUG] send_update resource={resource}");
         match update_item {
             UpdateStreamItem::NotFound => {
+                eprintln!("[HMR-DEBUG]   -> NotFound");
+
                 // If the resource was not found, we remove the stream and indicate that to the
                 // client.
                 streams.remove(&resource);
@@ -190,6 +194,30 @@ where
                 match &**update {
                     Update::Partial(partial) => {
                         let partial_instruction = &partial.instruction;
+                        // Log which modules are in this partial update
+                        if let Some(merged) = partial_instruction.get("merged") {
+                            if let Some(arr) = merged.as_array() {
+                                for item in arr {
+                                    if let Some(entries) = item.get("entries") {
+                                        if let Some(obj) = entries.as_object() {
+                                            let module_ids: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+                                            eprintln!("[HMR-DEBUG]   -> Partial update, modules: {module_ids:?}");
+                                        }
+                                    }
+                                    if let Some(chunks) = item.get("chunks") {
+                                        if let Some(obj) = chunks.as_object() {
+                                            let chunk_ids: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+                                            eprintln!("[HMR-DEBUG]   -> Partial update, chunks: {chunk_ids:?}");
+                                        }
+                                    }
+                                }
+                            } else {
+                                eprintln!("[HMR-DEBUG]   -> Partial update, merged is not array");
+                            }
+                        } else {
+                            eprintln!("[HMR-DEBUG]   -> Partial update, instruction keys: {:?}",
+                                partial_instruction.as_object().map(|o| o.keys().collect::<Vec<_>>()));
+                        }
                         client
                             .send(ClientUpdateInstruction::partial(
                                 &resource,
@@ -199,11 +227,13 @@ where
                             .await?;
                     }
                     Update::Missing | Update::Total(_) => {
+                        eprintln!("[HMR-DEBUG]   -> Total/Missing (restart)");
                         client
                             .send(ClientUpdateInstruction::restart(&resource, &issues))
                             .await?;
                     }
                     Update::None => {
+                        eprintln!("[HMR-DEBUG]   -> None (issues only)");
                         client
                             .send(ClientUpdateInstruction::issues(&resource, &issues))
                             .await?;
