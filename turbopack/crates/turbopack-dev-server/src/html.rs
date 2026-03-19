@@ -119,7 +119,10 @@ impl DevHtmlAsset {
         let this = self.await?;
         let context_path = this.path.parent();
         let mut chunk_paths = vec![];
-        for chunk in &*self.chunk_group().await?.assets.await? {
+        let chunk_group = self.chunk_group();
+        // Include all assets: primary, referenced, and expanded references
+        // (e.g. collect modules from __turbopack_collect__).
+        for chunk in &*chunk_group.all_assets().await? {
             let chunk_path = &*chunk.path().await?;
             if let Some(relative_path) = context_path.get_path_to(chunk_path) {
                 chunk_paths.push(format!("/{relative_path}").into());

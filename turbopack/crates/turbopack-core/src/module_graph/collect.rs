@@ -198,42 +198,42 @@ pub async fn collect_graph(graph: Vc<ModuleGraph>) -> Result<Vc<CollectedModules
         },
     )?;
 
-    // println!("after graph:");
-    // println!(
-    //     "{:#?}",
-    //     entry_modules
-    //         .iter()
-    //         .enumerate()
-    //         .map(async |(i, m)| Ok((i, m.ident_string().await?)))
-    //         .try_join()
-    //         .await?
-    // );
+    eprintln!("[COLLECT-DEBUG] after graph:");
+    eprintln!(
+        "[COLLECT-DEBUG] entry_modules: {:#?}",
+        entry_modules
+            .iter()
+            .enumerate()
+            .map(async |(i, m)| Ok((i, m.ident_string().await?)))
+            .try_join()
+            .await?
+    );
 
-    // println!(
-    //     "{:#?}",
-    //     emitted_references
-    //         .iter()
-    //         .map(async |(data, target, _)| Ok((
-    //             data,
-    //             target.ident_string().await?,
-    //             module_entry_membership.get(target)
-    //         )))
-    //         .try_join()
-    //         .await?
-    // );
+    eprintln!(
+        "[COLLECT-DEBUG] emitted_references: {:#?}",
+        emitted_references
+            .iter()
+            .map(async |(data, target, _)| Ok((
+                &data.chunking_type,
+                target.ident_string().await?,
+                module_entry_membership.get(target)
+            )))
+            .try_join()
+            .await?
+    );
 
-    // println!(
-    //     "{:#?}",
-    //     collecting_modules
-    //         .iter()
-    //         .map(async |target| Ok((
-    //             target.ident_string().await?,
-    //             target.namespace().await?,
-    //             module_entry_membership.get(&ResolvedVc::upcast(*target))
-    //         )))
-    //         .try_join()
-    //         .await?
-    // );
+    eprintln!(
+        "[COLLECT-DEBUG] collecting_modules: {:#?}",
+        collecting_modules
+            .iter()
+            .map(async |target| Ok((
+                target.ident_string().await?,
+                target.namespace().await?,
+                module_entry_membership.get(&ResolvedVc::upcast(*target))
+            )))
+            .try_join()
+            .await?
+    );
 
     let collecting_modules = {
         let mut map: FxHashMap<RcStr, Vec<ResolvedVc<Box<dyn CollectingModule>>>> =

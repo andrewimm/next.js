@@ -558,7 +558,7 @@ async fn build_internal(
         let mut scripts = Vec::new();
         let mut stylesheets = Vec::new();
         for group in &entry_chunk_groups {
-            for chunk in &*group.await?.assets.await? {
+            for chunk in &*group.all_assets().await? {
                 let chunk_path = chunk.path().await?;
                 if let Some(rel) = build_output_root.get_path_to(&chunk_path) {
                     if rel.ends_with(".js") {

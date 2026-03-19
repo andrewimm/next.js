@@ -167,7 +167,15 @@ async fn get_client_module_options_context(
         .resolved_cell(),
     );
 
-    let mut module_rules = Vec::new();
+    // Start with the collect module rule from the base context, then add
+    // any SWC plugin rules. The collect rule must be preserved because the
+    // second ModuleOptionsContext below overrides module_rules.
+    let mut module_rules = vec![ModuleRule::new(
+        RuleCondition::ReferenceType(ReferenceTypeCondition::Collect),
+        vec![ModuleRuleEffect::ModuleType(ModuleType::Custom(
+            ResolvedVc::upcast(CollectModuleType::new().to_resolved().await?),
+        ))],
+    )];
     if !swc_plugins.is_empty() {
         let rule = build_swc_plugin_rule(&swc_plugins).await?;
         module_rules.push(rule);
